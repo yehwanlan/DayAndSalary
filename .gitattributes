@@ -1,0 +1,5 @@
+* text=auto
+
+# 批次檔與 VBScript 在 Windows 上以 CRLF 取出
+*.bat text eol=crlf
+*.vbs text eol=crlf

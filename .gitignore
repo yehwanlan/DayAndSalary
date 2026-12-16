@@ -1,0 +1,8 @@
+# 個人設定：含月薪、請假時數等個人資料
+config.json
+
+# 執行期例外紀錄
+tray_salary_error.log
+
+# 備份檔
+*.bak
