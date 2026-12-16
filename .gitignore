@@ -6,3 +6,4 @@ tray_salary_error.log
 
 # 備份檔
 *.bak
+config.json.bad

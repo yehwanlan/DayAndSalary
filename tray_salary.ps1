@@ -9,8 +9,9 @@
 #   - 摸魚膠囊：縮成一條膠囊，每兩秒輪播當日 / 本月
 #   - 系統列圖示：工時進度環 + 金額，滑鼠移上去顯示本月 / 當日
 #
-# 計薪公式 (集中在 Get-PayModel，看板、請假扣薪、圓夢計算共用)
-#   日薪 = 月薪 ÷ 應上班天數 (workdays)；時薪 = 日薪 ÷ 每日淨工時 (上下班時段扣掉午休)
+# 計薪公式 (集中在 Get-PayModel)
+#   時薪 = 月薪 ÷ 應上班天數 (workdays) ÷ 每日淨工時 (上下班時段扣掉午休)：請假扣薪、圓夢計算用
+#   看板每日累積 = 月薪 ÷ 當月計薪天數 (日曆制為當月實際天數，工作日制為當月平日天數)，月底剛好等於月薪
 #
 # 設定存在同資料夾的 config.json，執行中修改會自動重新載入；欄位說明見 README.md。
 # 本檔必須以「UTF-8 含 BOM」儲存：Windows PowerShell 5.1 讀無 BOM 的檔案時用系統字碼頁
@@ -26,19 +27,23 @@ Add-Type -AssemblyName System.Drawing
 # 1. 單一實例互斥鎖 (Single Instance Mutex) 與喚醒機制 (EventWaitHandle)
 # ------------------------------------------------------------------------------
 $currentPid = $PID
+$currentSession = (Get-Process -Id $PID).SessionId
 
 # 清理舊的重複殘留進程（若先前使用者連點產生的幽靈行程）
+# 只結束自己這個登入工作階段裡的，不動同一台電腦上其他使用者的執行個體
 try {
-    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' AND SessionId = $currentSession" -ErrorAction SilentlyContinue | ForEach-Object {
         if ($_.ProcessId -ne $currentPid -and $_.CommandLine -like "*tray_salary.ps1*") {
             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
         }
     }
 } catch {}
 
-$userNameClean = [System.Environment]::UserName -replace '[^a-zA-Z0-9_]', ''
-$mutexName = "Global\RealTimeSalary_TrayApp_Mutex_" + $userNameClean
-$wakeEventName = "Global\RealTimeSalary_WakeHUD_Event_" + $userNameClean
+# Local\ 命名空間只在目前工作階段可見，加上使用者 SID 區分同一工作階段內的不同帳號；
+# 不用 Global\ 與使用者名稱：其他使用者可先建立同名物件，中文帳號名稱過濾後也會變成空字串而互相衝突
+$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$mutexName = "Local\RealTimeSalary_TrayApp_Mutex_" + $userSid
+$wakeEventName = "Local\RealTimeSalary_WakeHUD_Event_" + $userSid
 
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
@@ -120,14 +125,15 @@ if (-not ([System.Management.Automation.PSTypeName]'TrayRunspaceGuard').Type) {
 [TrayRunspaceGuard]::Install((Join-Path $ScriptDir "tray_salary_error.log"))
 $StartupShortcut = Join-Path ([Environment]::GetFolderPath("Startup")) "即時薪水計時器.lnk"
 
-function Load-Config {
-    if (Test-Path $ConfigFile) {
-        try {
-            $json = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            return $json
-        } catch {}
-    }
-    # 沒有 config.json 時的預設值 (月薪為範例值，第一次開啟 ⚙️ 設定改成自己的)
+function Write-AppLog ([string]$text) {
+    try {
+        Add-Content -Path (Join-Path $ScriptDir "tray_salary_error.log") -Encoding UTF8 `
+            -Value ("{0}  {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $text)
+    } catch {}
+}
+
+# 沒有 config.json、或檔案缺欄位時使用的預設值 (月薪為範例值，第一次開啟 ⚙️ 設定改成自己的)
+function New-DefaultConfig {
     return [PSCustomObject]@{
         monthlySalary = 30000
         calcMode = "calendar"
@@ -146,9 +152,36 @@ function Load-Config {
     }
 }
 
+# 讀取 config.json：先放預設值再用檔案內容覆蓋，確保每個欄位都存在
+# (舊版或手寫的設定檔缺欄位時，之後 $cfg.欄位 = 值 的指派才不會失敗)。
+# 檔案不存在回傳預設值；檔案存在但格式錯誤回傳 $null，由呼叫端決定沿用哪一份設定。
+function Load-Config {
+    $cfg = New-DefaultConfig
+    if (-not (Test-Path $ConfigFile)) { return $cfg }
+    try {
+        $json = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    if ($json -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    foreach ($p in $json.PSObject.Properties) {
+        $cfg | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value -Force
+    }
+    return $cfg
+}
+
+# config.json 格式錯誤 (例如手動編輯打錯字) 時不改用預設值，而是沿用目前的設定；
+# 之後第一次存檔前先把壞掉的檔案備份成 config.json.bad，覆寫後內容也不會遺失。
+$script:configBroken = $false
+
 function Save-Config ($cfg) {
     try {
+        if ($script:configBroken -and (Test-Path $ConfigFile)) {
+            Copy-Item $ConfigFile "$ConfigFile.bad" -Force
+            Write-AppLog "config.json 格式錯誤，覆寫前已備份為 config.json.bad"
+        }
         $cfg | ConvertTo-Json -Depth 4 | Set-Content $ConfigFile -Encoding UTF8
+        $script:configBroken = $false
     } catch {}
 }
 
@@ -187,8 +220,12 @@ function Format-Hours ([double]$hours) {
 }
 
 # ------------------------------------------------------------------------------
-# 計薪模型：看板、請假扣薪、圓夢計算共用同一組費率
-# 日薪 = 月薪 ÷ 應上班天數 (D)；時薪 = 日薪 ÷ 每日淨工時 (上下班時段扣掉午休)
+# 計薪模型：看板、請假扣薪、圓夢計算共用
+#   時薪 (Hourly、RatePerDay、RatePerSec) = 月薪 ÷ 應上班天數 (D) ÷ 每日淨工時 (上下班時段扣掉午休)
+#     D 設 30 時就是勞動部「月薪 ÷ 30 ÷ 8」；請假扣薪與圓夢計算用這組，不因月份大小而變動。
+#   看板累積 (AccrualPerDay、AccrualPerSec) = 月薪 ÷ 當月計薪天數 ÷ 每日淨工時
+#     計薪天數：日曆制是當月實際天數 (28–31)，工作日制是當月週一到週五的天數；
+#     固定除以 D 的話，31 天的月份月底會超過月薪、2 月會不足，所以累積改用當月實際天數。
 # ------------------------------------------------------------------------------
 function Get-PayModel ($cfg, [DateTime]$now) {
     $parseSec = {
@@ -215,9 +252,20 @@ function Get-PayModel ($cfg, [DateTime]$now) {
 
     $ratePerDay = $N / $D
     $ratePerSec = $ratePerDay / $netWorkSec
+
+    $accrualDays = $daysInMonth
+    if ($calcMode -ne "calendar") {
+        $accrualDays = 0
+        for ($d = 1; $d -le $daysInMonth; $d++) {
+            $dow = [DateTime]::new($now.Year, $now.Month, $d).DayOfWeek
+            if ($dow -ne 'Saturday' -and $dow -ne 'Sunday') { $accrualDays++ }
+        }
+    }
+    $accrualPerDay = $N / $accrualDays
     return @{
         N = $N; CalcMode = $calcMode; D = $D
         RatePerDay = $ratePerDay; RatePerSec = $ratePerSec; Hourly = $ratePerSec * 3600
+        AccrualDays = $accrualDays; AccrualPerDay = $accrualPerDay; AccrualPerSec = $accrualPerDay / $netWorkSec
         Start = $tStart; End = $tEnd; LunchStart = $tLunchStart; LunchEnd = $tLunchEnd
         MorningSec = $morningSec; AfternoonSec = $afternoonSec; NetWorkSec = $netWorkSec
         TotalDaySpan = [Math]::Max(1, $tEnd - $tStart)
@@ -261,7 +309,7 @@ function Get-ClockAfterWork ($pay, [int]$sec, [double]$workSec) {
     return [Math]::Max($s, $pay.LunchEnd) + $workSec
 }
 
-# 照看板的累積方式往後推，從現在起累積到 $amount 元是什麼時候：
+# 從現在起累積到 $amount 元是什麼時候：用時薪 (RatePerSec，與「需要工作 X 小時」同一費率) 往後推，
 # 平日只在上班時段累積；日曆制 (calendar) 的週末整天有薪，當天 00:00 就整筆入帳。
 # 回傳 @{ Time; PaidRestDay }。沒有工時或沒有薪水時回傳 $null。
 # 日期超出 DateTime 範圍 (金額大到要推算幾千年) 時 AddDays 會拋例外，由呼叫端處理。
@@ -313,6 +361,12 @@ function Get-GoalReachTime ($pay, [DateTime]$now, [double]$amount) {
 }
 
 $global:cfg = Load-Config
+if ($null -eq $global:cfg) {
+    # 啟動時就讀不到：只能先用預設值；存檔前 Save-Config 會先備份壞掉的檔案
+    $script:configBroken = $true
+    Write-AppLog "config.json 格式錯誤，暫用預設值"
+    $global:cfg = New-DefaultConfig
+}
 # 確保啟動時看板預設呈現
 if ($null -eq $global:cfg.showFloatingWidget) {
     $global:cfg.showFloatingWidget = $true
@@ -1843,21 +1897,30 @@ function Update-SalaryState {
         $lastWrite = (Get-Item $ConfigFile).LastWriteTimeUtc
         if ($script:lastConfigFileWrite -ne $lastWrite) {
             $script:lastConfigFileWrite = $lastWrite
-            $global:cfg = Load-Config
+            $loaded = Load-Config
+            if ($null -ne $loaded) {
+                $global:cfg = $loaded
+                $script:configBroken = $false
+            } elseif (-not $script:configBroken) {
+                # 格式錯誤：沿用目前的設定，不換成預設值 (見 Save-Config 的備份說明)
+                $script:configBroken = $true
+                Write-AppLog "config.json 格式錯誤，沿用目前設定"
+            }
         }
     }
 
     $cfg = $global:cfg
     $pay = Get-PayModel $cfg $now
     $calcMode = $pay.CalcMode
-    $ratePerDay = $pay.RatePerDay
+    # 看板累積用當月實際計薪天數的費率，月底剛好累積到月薪 (見 Get-PayModel)
+    $ratePerDay = $pay.AccrualPerDay
     $tStart = $pay.Start
     $tEnd = $pay.End
     $tLunchStart = $pay.LunchStart
     $tLunchEnd = $pay.LunchEnd
     $morningSec = $pay.MorningSec
     $totalDaySpan = $pay.TotalDaySpan
-    $ratePerSec = $pay.RatePerSec
+    $ratePerSec = $pay.AccrualPerSec
     $currentSec = ($now.Hour * 3600) + ($now.Minute * 60) + $now.Second
     $isWeekend = ($now.DayOfWeek -eq 'Saturday' -or $now.DayOfWeek -eq 'Sunday')
 
@@ -1935,7 +1998,7 @@ function Update-SalaryState {
             }
         }
     }
-    # 當月請假扣薪：時薪取自 Get-PayModel (與即時計薪同一來源)，從本月累積扣除，不低於 0
+    # 當月請假扣薪：時薪取自 Get-PayModel (月薪 ÷ D ÷ 每日淨工時，不隨月份大小變動)，從本月累積扣除，不低於 0
     $hourlyWage = $pay.Hourly
     $leave = Get-LeaveHours $cfg $now
     $leaveDeduction = Get-LeaveDeduction $hourlyWage $leave.Sick $leave.Personal
@@ -1991,8 +2054,11 @@ function Update-SalaryState {
     # 4. 更新進度條
     $pnlProgressBar.Invalidate()
 
-    # 4-1. 底部小字：本月有請假時改顯示扣薪金額
-    if ($leaveDeduction -gt 0) {
+    # 4-1. 底部小字：設定檔格式錯誤時優先提醒；本月有請假時改顯示扣薪金額
+    if ($script:configBroken) {
+        $lblFooterHint.Text = "⚠ config.json 格式有誤，修正後會自動套用"
+        $lblFooterHint.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
+    } elseif ($leaveDeduction -gt 0) {
         $lblFooterHint.Text = "📝 本月請假扣薪 -$cur $($leaveDeduction.ToString('N2')) (病$(Format-Hours $leave.Sick)h 事$(Format-Hours $leave.Personal)h)"
         $lblFooterHint.ForeColor = [System.Drawing.Color]::FromArgb(251, 146, 60)
     } else {
